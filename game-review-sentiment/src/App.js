@@ -396,6 +396,19 @@ const App = () => {
                         </div>
                       </div>
 
+                      {gameAnalytics.summaries != "" && (
+                        <div className="bg-gray-700 rounded-lg p-6">
+                          <h3 className="text-xl font-semibold text-white mb-4">Game Review Summary</h3>
+                          <div className="space-y-4">
+                            <div className="bg-gray-600 rounded-lg p-4 flex justify-between items-center">
+                              <div className="flex-1">
+                                <p className="text-white">"{gameAnalytics.summaries}"</p>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       {/* Recent Reviews */}
                       {gameAnalytics.recentReviews && gameAnalytics.recentReviews.length > 0 && (
                         <div className="bg-gray-700 rounded-lg p-6">

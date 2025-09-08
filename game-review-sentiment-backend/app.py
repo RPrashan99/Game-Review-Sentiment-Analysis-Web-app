@@ -2,17 +2,17 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import torch
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, pipeline, AutoModelForSeq2SeqLM
 import numpy as np
 from datetime import datetime
 import sqlite3
 import json
 import os
+import pandas as pd
 
 app = Flask(__name__)
-CORS(app)  # Enable CORS for React frontend
+CORS(app)
 
-# Global variables for model and tokenizer
 model = None
 tokenizer = None
 
@@ -26,7 +26,6 @@ class BertSentimentAnalyzer:
         """Load your trained BERT model"""
         try:
             if os.path.exists(model_path):
-                # Load from local directory
                 print(f"Loading model from: {model_path}")
                 self.tokenizer = AutoTokenizer.from_pretrained(model_path)
                 self.model = AutoModelForSequenceClassification.from_pretrained(model_path)
@@ -54,7 +53,6 @@ class BertSentimentAnalyzer:
             return None, None
         
         try:
-            # Tokenize input
             inputs = self.tokenizer(
                 text,
                 padding=True,
@@ -63,18 +61,14 @@ class BertSentimentAnalyzer:
                 return_tensors="pt"
             )
             
-            # Move to device
             inputs = {k: v.to(self.device) for k, v in inputs.items()}
             
-            # Make prediction
             with torch.no_grad():
                 outputs = self.model(**inputs)
                 predictions = torch.nn.functional.softmax(outputs.logits, dim=-1)
-                
-            # Get predicted class and confidence
+        
             confidence, predicted_class = torch.max(predictions, dim=1)
             
-            # Convert to readable format
             sentiment = "positive" if predicted_class.item() == 1 else "negative"
             confidence_score = confidence.item()
             
@@ -84,8 +78,107 @@ class BertSentimentAnalyzer:
             print(f"Error in prediction: {str(e)}")
             return None, None
 
-# Initialize analyzer
+class GameReviewSummarizer:
+    def __init__(self):
+        self.model = None
+        self.tokenizer = None
+        self.summarizer = None
+        self.device = 0 if torch.cuda.is_available() else -1
+
+    def load_model(self, model_path=None):
+        """
+        Load summarization model (local or pretrained).
+        """
+        try:
+            if model_path and os.path.exists(model_path):
+                print(f"Loading summarizer model from: {model_path}")
+                self.model = AutoModelForSeq2SeqLM.from_pretrained(model_path)
+                self.tokenizer = AutoTokenizer.from_pretrained(model_path)
+            else:
+                print("Loading pre-trained BART model (facebook/bart-large-cnn)...")
+                self.tokenizer = AutoTokenizer.from_pretrained("facebook/bart-large-cnn")
+                self.model = AutoModelForSeq2SeqLM.from_pretrained("facebook/bart-large-cnn")
+
+            # Build pipeline
+            self.summarizer = pipeline(
+                "summarization",
+                model=self.model,
+                tokenizer=self.tokenizer,
+                device=self.device
+            )
+
+            print("✅ Summarizer model loaded successfully!")
+            return True
+
+        except Exception as e:
+            print(f"❌ Error loading model: {str(e)}")
+            return False
+
+    @staticmethod
+    def chunk_reviews(reviews, chunk_size=20):
+        """Split reviews into smaller chunks."""
+        for i in range(0, len(reviews), chunk_size):
+            yield reviews[i:i + chunk_size]
+
+    def summarize_chunk(self, chunk, style="generic"):
+        """Summarize a single chunk of reviews."""
+        text_block = " ".join([str(r) for r in chunk if str(r).strip()]).strip()
+        if not text_block:
+            return ""
+
+        if style == "aspect":
+            prompt = (
+                "Summarize the following game reviews by grouping into "
+                "Gameplay, Story, Graphics, Performance, and Multiplayer:\n" + text_block
+            )
+        elif style == "proscons":
+            prompt = "Summarize the following game reviews into Pros and Cons:\n" + text_block
+        else:  # generic
+            prompt = (
+                "Summarize the following game reviews in 5 sentences. "
+                "Highlight both positive and negative feedback. "
+                "Focus on Gameplay, Story, Graphics, and Performance.\n" + text_block
+            )
+
+        try:
+            summary = self.summarizer(prompt, max_length=80, min_length=30, do_sample=False)[0]["summary_text"]
+        except Exception as e:
+            print(f"Error summarizing chunk: {e}")
+            summary = ""
+        return summary
+
+    def summarize_game(self, reviews, style="generic", max_reviews=1000):
+        """Summarize all reviews for one game."""
+        reviews = [str(r) for r in reviews if str(r).strip()]
+        if not reviews:
+            return "No valid reviews to summarize."
+
+        reviews = reviews[:max_reviews]
+
+        chunk_summaries = []
+        for chunk in self.chunk_reviews(reviews, chunk_size=20):
+            summary = self.summarize_chunk(chunk, style)
+            if summary:
+                chunk_summaries.append(summary)
+
+        if not chunk_summaries:
+            return "No summary could be generated."
+
+        try:
+            final_summary = self.summarizer(
+                " ".join(chunk_summaries),
+                max_length=120,
+                min_length=40,
+                do_sample=False
+            )[0]["summary_text"]
+        except Exception as e:
+            print(f"Error in meta-summarization: {e}")
+            final_summary = "Summary generation failed."
+
+        return final_summary
+
 analyzer = BertSentimentAnalyzer()
+summarizer = GameReviewSummarizer()
 
 # Database functions
 def init_db():
@@ -101,6 +194,15 @@ def init_db():
             review_text TEXT,
             sentiment TEXT,
             confidence REAL,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS summaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_name TEXT,
+            summary TEXT,
             timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     ''')
@@ -126,6 +228,69 @@ def store_review(game_name, review_text, sentiment, confidence):
     except Exception as e:
         print(f"Error storing review: {e}")
 
+def store_summary(game_name, summary):
+    """Store summary in database for analytics"""
+    try:
+        conn = sqlite3.connect('game_reviews.db')
+        cursor = conn.cursor()
+        
+        cursor.execute(
+            "INSERT INTO summaries (game_name, summary) VALUES (?, ?)",
+            (game_name, summary)
+        )
+        
+        conn.commit()
+        conn.close()
+        
+    except Exception as e:
+        print(f"Error storing summary: {e}")
+
+def store_csv_to_db(csv_path, db_path="game_reviews.db"):
+    # Load CSV
+    df = pd.read_csv(csv_path)
+
+    # Ensure correct columns
+    if not {"game_title", "summary"}.issubset(df.columns):
+        raise ValueError("CSV must contain 'game_title' and 'summary' columns")
+
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+
+    skipped = 0
+    inserted = 0
+
+    for _, row in df.iterrows():
+        try:
+            cursor.execute(
+                "INSERT INTO summaries (game_name, summary) VALUES (?, ?)",
+                (row["game_title"], row["summary"])
+            )
+            inserted += 1
+        except sqlite3.IntegrityError:
+            # Duplicate due to UNIQUE constraint
+            skipped += 1
+
+    conn.commit()
+    conn.close()
+
+    print(f"Inserted {inserted} new summaries, skipped {skipped} duplicates.")
+
+def check_reviews_count(game_name):
+    """Check number of reviews in the database"""
+    try:
+        conn = sqlite3.connect('game_reviews.db')
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT COUNT(*) FROM reviews WHERE LOWER(game_name) LIKE ?", (f'%{game_name.lower()}%',))
+        count = cursor.fetchone()[0]
+        
+        conn.close()
+        return count
+        
+    except Exception as e:
+        print(f"Error checking reviews count: {e}")
+        return 0
+
 # API Routes
 
 @app.route('/api/health', methods=['GET'])
@@ -150,15 +315,13 @@ def predict_sentiment_api():
         if not text:
             return jsonify({'error': 'No text provided'}), 400
         
-        # Get prediction from BERT model
         sentiment, confidence = analyzer.predict(text)
         
         if sentiment is None:
             return jsonify({'error': 'Model prediction failed'}), 500
         
-        # Store in database for analytics
         store_review(game_name, text, sentiment, confidence)
-        
+
         response = {
             'sentiment': sentiment,
             'confidence': confidence,
@@ -202,7 +365,18 @@ def get_game_analytics(game_name):
             }
             for row in cursor.fetchall()
         ]
-        
+
+        if(check_reviews_count(game_name) > 10):
+            summary = summarizer.summarize_game(reviews=recent_reviews)
+            store_summary(game_name, summary)
+
+        # Get summaries
+        cursor.execute(
+            "SELECT summary FROM summaries WHERE LOWER(game_name) LIKE ?",
+            (f'%{game_name.lower()}%',)
+        )
+        summaries = [row[0] for row in cursor.fetchall()]
+
         # Get monthly data (last 6 months)
         cursor.execute("""
             SELECT 
@@ -256,7 +430,8 @@ def get_game_analytics(game_name):
                 'negative': negative_count
             },
             'monthlyData': list(reversed(formatted_monthly)),
-            'recentReviews': recent_reviews
+            'recentReviews': recent_reviews,
+            'summaries': summaries
         }
         
         return jsonify(response)
@@ -293,13 +468,18 @@ if __name__ == '__main__':
     
     # Initialize database
     init_db()
+    DATA_PATH = os.path.join(os.path.dirname(__file__), "data/game_summaries_FBBart.csv")
+    store_csv_to_db(csv_path=DATA_PATH)
     
     # Load BERT model
     MODEL_PATH = os.path.join(os.path.dirname(__file__), "model")
-    #MODEL_PATH = "C:\\Users\\rpras\\OneDrive\\Documents\\Rashmitha\\Semester_7\\Advanced AI\\Project\\Sentiment UI\\game-review-sentiment-backend\\model"  # Change this to your model path
     model_loaded = analyzer.load_model(MODEL_PATH)
-    
-    if not model_loaded:
+
+    # Load Summarization model
+    MODEL_PATH_SUMMARIZER = os.path.join(os.path.dirname(__file__), "model/summarizer/facebook_bart_large/Summarizer")
+    model_loaded_summarizer = summarizer.load_model(MODEL_PATH_SUMMARIZER)
+
+    if not model_loaded and not model_loaded_summarizer:
         print("⚠️  Warning: Using pre-trained model. Replace with your trained model.")
     
     print("🌐 API will be available at: http://localhost:5000")
@@ -307,4 +487,4 @@ if __name__ == '__main__':
     print("🔗 Test the API at: http://localhost:5000/api/health")
     
     # Start Flask app
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    app.run(debug=False, host='0.0.0.0', port=5000)
