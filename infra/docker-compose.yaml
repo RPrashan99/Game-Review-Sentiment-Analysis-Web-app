@@ -1,0 +1,46 @@
+version: "3.8"
+services:
+  frontend:
+    build: ../game-review-sentiment
+    ports:
+      - "3000:80"
+    depends_on: ["backend"]
+
+  backend:
+    build: ../game-review-sentiment-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../game-review-sentiment-backend/models:/app/models
+      - ./data:/app/data
+    environment:
+      - MODEL_ROOT=/app/models
+      - SENTIMENT_MODEL_PATH=/app/models/sentiment/v1
+      - SUMMARY_MODEL_PATH=/app/models/summarizer/v1
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    depends_on:
+      - mlflow
+      - prometheus
+
+  mlflow:
+    image: mlfloworg/mlflow:latest
+    environment:
+      - MLFLOW_TRACKING_URI=http://0.0.0.0:5000
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./mlruns:/mlflow/mlruns
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./mlops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus

@@ -1,0 +1,19 @@
+FROM python:3.10-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# system deps (add as needed)
+RUN apt-get update && apt-get install -y build-essential git
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# create model dir for mounting
+VOLUME ["/app/model"]
+
+EXPOSE 8000
+# use gunicorn for production
+CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:8000", "app:app"]
